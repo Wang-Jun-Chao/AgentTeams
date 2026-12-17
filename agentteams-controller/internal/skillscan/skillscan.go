@@ -9,8 +9,7 @@
 //     mounted unix socket (raw HTTP — the controller image has no docker
 //     CLI). The payload goes in as one tar (archive API), the probe runs
 //     detached, and the verdict comes back as a file (archive API).
-//   - k8s mode: not implemented in v1 — the scan fails closed (uploads
-//     mark scan.status="skipped"; assign materialization skips + warns).
+//   - k8s mode: stream the payload to the Manager Pod over pods/exec.
 //
 // The gate is the gate: the probe bypasses the runtime scanner's
 // off/warn/block configuration (it calls SkillScanner.scan_skill directly,
@@ -41,6 +40,8 @@ import (
 	"time"
 
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -96,8 +97,10 @@ var ErrUnavailable = errors.New("skill scan unavailable")
 // Config configures a Client.
 type Config struct {
 	// KubeMode selects the backend: "embedded" → Docker Engine API;
-	// anything else → the k8s backend (fail-closed in v1).
-	KubeMode string
+	// anything else → the k8s backend.
+	KubeMode   string
+	K8sClient  kubernetes.Interface
+	RESTConfig *rest.Config
 	// Client/Namespace resolve the Manager CR (container + runtime
 	// check). A nil Client makes embedded scans unavailable.
 	Client    client.Client
@@ -134,8 +137,7 @@ type cacheEntry struct {
 }
 
 // New creates a Client. KubeMode selects the backend: "embedded" → Docker
-// Engine API over the socket; any other value → the k8s backend
-// (fail-closed in v1).
+// Engine API over the socket; any other value → the k8s backend.
 func New(cfg Config) *Client {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 90 * time.Second
@@ -159,7 +161,7 @@ func New(cfg Config) *Client {
 		}
 		backend = newDockerBackend(cfg, cli, base)
 	} else {
-		backend = &k8sBackend{}
+		backend = &k8sBackend{cfg: cfg}
 	}
 	return &Client{cfg: cfg, backend: backend, cache: map[string]cacheEntry{}}
 }

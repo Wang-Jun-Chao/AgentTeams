@@ -40,13 +40,12 @@ type dockerBackend struct {
 	cfg     Config
 	cli     *http.Client
 	baseURL string
-	k8s     client.Client // Manager CR lookup (container + runtime)
 }
 
 // newDockerBackend builds the embedded-mode backend. cli may be a test
 // client (httptest TCP); in production it dials the unix socket.
 func newDockerBackend(cfg Config, cli *http.Client, baseURL string) *dockerBackend {
-	return &dockerBackend{cfg: cfg, cli: cli, baseURL: baseURL, k8s: cfg.Client}
+	return &dockerBackend{cfg: cfg, cli: cli, baseURL: baseURL}
 }
 
 // Run executes one scan: upload the payload, run the probe, read the
@@ -87,11 +86,28 @@ func (b *dockerBackend) Run(ctx context.Context, name string, files map[string][
 // The default QwenPaw and Codex Manager images bundle the QwenPaw scanner.
 // Missing modules or an unreadable verdict still fail closed at assignment.
 func (b *dockerBackend) selectScanTarget(ctx context.Context) (*scanTarget, error) {
-	if b.k8s == nil {
+	manager, err := scanManager(ctx, b.cfg)
+	if err != nil {
+		return nil, err
+	}
+	uid, err := shortUUID()
+	if err != nil {
+		return nil, err
+	}
+	prefix := b.cfg.ResourcePrefix.Or(authpkg.DefaultResourcePrefix)
+	return &scanTarget{
+		container: prefix.ManagerPodName(manager.Name),
+		tmpDir:    tmpRoot + "/" + uid,
+		verdict:   tmpRoot + "/" + uid + ".verdict",
+	}, nil
+}
+
+func scanManager(ctx context.Context, cfg Config) (*v1beta1.Manager, error) {
+	if cfg.Client == nil {
 		return nil, errors.New("no k8s client: cannot resolve the scan container")
 	}
 	var managers v1beta1.ManagerList
-	if err := b.k8s.List(ctx, &managers, client.InNamespace(b.cfg.Namespace)); err != nil {
+	if err := cfg.Client.List(ctx, &managers, client.InNamespace(cfg.Namespace)); err != nil {
 		return nil, fmt.Errorf("list managers: %w", err)
 	}
 	var manager *v1beta1.Manager
@@ -111,16 +127,7 @@ func (b *dockerBackend) selectScanTarget(ctx context.Context) (*scanTarget, erro
 		return nil, fmt.Errorf("manager runtime %q cannot run the qwenpaw skill scanner", manager.Spec.Runtime)
 	}
 
-	uid, err := shortUUID()
-	if err != nil {
-		return nil, err
-	}
-	prefix := b.cfg.ResourcePrefix.Or(authpkg.DefaultResourcePrefix)
-	return &scanTarget{
-		container: prefix.ManagerPodName(manager.Name),
-		tmpDir:    tmpRoot + "/" + uid,
-		verdict:   tmpRoot + "/" + uid + ".verdict",
-	}, nil
+	return manager, nil
 }
 
 // buildSkillTar renders the payload as a tar whose entries live under

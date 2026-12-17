@@ -656,6 +656,8 @@ func (a *App) initServiceLayer(_ context.Context) error {
 
 	a.skillScanner = skillscan.New(skillscan.Config{
 		KubeMode:       a.cfg.KubeMode,
+		K8sClient:      a.k8sClient,
+		RESTConfig:     a.restCfg,
 		Client:         a.mgr.GetClient(),
 		Namespace:      a.namespace,
 		ResourcePrefix: authpkg.ResourcePrefix(a.cfg.ResourcePrefix),
