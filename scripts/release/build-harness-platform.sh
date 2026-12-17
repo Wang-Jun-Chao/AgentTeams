@@ -61,7 +61,15 @@ case "$runtime" in
     ;;
   codex)
     docker run --rm --platform "$platform" --entrypoint codex "$image" --version
-    docker run --rm --platform "$platform" --entrypoint /opt/venv/bin/python "$image" -c 'import agentteams_codex.bridge'
+    docker run --rm --platform "$platform" --network none --entrypoint /opt/venv/bin/python \
+      -v "$PWD/shared/lib:/core-lib:ro" "$image" -c '
+from pathlib import Path
+from agentteams_codex import bridge
+import worker_matrix_raw, worker_matrix_state, worker_matrix_history, agentteams_receipts
+for module in (worker_matrix_raw, worker_matrix_state, worker_matrix_history, agentteams_receipts):
+    path = Path(module.__file__)
+    if path.read_bytes() != (Path("/core-lib") / path.name).read_bytes():
+        raise SystemExit(f"Stale Codex runtime module: {path.name}")'
     ;;
 esac
 docker push "$image"

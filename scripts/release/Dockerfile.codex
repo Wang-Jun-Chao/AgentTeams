@@ -2,5 +2,8 @@ ARG CONTROLLER_IMAGE
 ARG CODEX_IMAGE
 FROM ${CONTROLLER_IMAGE} AS controller
 FROM ${CODEX_IMAGE}
+# The Controller can retire Matrix input bodies after delivery. Keep the
+# history reader, admission checks and receipts in sync even on a cached base.
+COPY shared/lib/*.py /opt/agentteams/scripts/lib/
 COPY --from=controller /usr/local/bin/agt /usr/local/bin/agt
 COPY --from=controller /opt/agentteams/agent/ /opt/agentteams/agent/
