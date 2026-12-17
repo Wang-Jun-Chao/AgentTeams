@@ -15,6 +15,7 @@ import (
 	authpkg "github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/auth"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/backend"
 	"github.com/agentscope-ai/AgentTeams/agentteams-controller/internal/httputil"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -26,6 +27,7 @@ type monitoringReader interface {
 type monitoringHandler struct {
 	deps   ServerDeps
 	reader monitoringReader
+	kube   *kubeMonitoring
 }
 
 type monitoringTarget struct {
@@ -41,12 +43,15 @@ type monitoringTarget struct {
 	Reason           string                    `json:"reason,omitempty"`
 	Metrics          *backend.ContainerMetrics `json:"metrics"`
 	container        string
+	ownerUID         types.UID
 }
 
 func newMonitoringHandler(deps ServerDeps) *monitoringHandler {
 	h := &monitoringHandler{deps: deps}
 	if deps.KubeMode == "embedded" && deps.SocketPath != "" {
 		h.reader = backend.NewDockerBackend(backend.DockerConfig{SocketPath: deps.SocketPath}, "")
+	} else if deps.KubeMode == "incluster" && deps.K8sClient != nil && deps.Namespace != "" {
+		h.kube = &kubeMonitoring{core: deps.K8sClient.CoreV1(), namespace: deps.Namespace, controller: deps.ControllerName}
 	}
 	return h
 }
@@ -70,10 +75,11 @@ func (h *monitoringHandler) targets(ctx context.Context) ([]monitoringTarget, er
 	workerPrefix := h.deps.ContainerPrefix
 	rows := make([]monitoringTarget, 0, len(workers.Items)+len(managers.Items)+2)
 	for _, m := range managers.Items {
-		rows = append(rows, monitoringTarget{Kind: "manager", Name: m.Name, Runtime: m.Spec.Runtime, Model: m.Spec.Model, Phase: m.Status.Phase, container: prefix.ManagerPodName(m.Name)})
+		rows = append(rows, monitoringTarget{Kind: "manager", Name: m.Name, Runtime: m.Spec.Runtime, Model: m.Spec.Model, Phase: m.Status.Phase, container: prefix.ManagerPodName(m.Name), ownerUID: m.UID})
 	}
 	for _, w := range workers.Items {
 		row := monitoringTarget{Kind: "worker", Name: w.Name, Runtime: w.Spec.Runtime, Model: w.Spec.Model, Phase: w.Status.Phase, AgentStatus: w.Status.AgentStatus, RunningTaskCount: w.Status.RunningTaskCount, container: workerPrefix + w.Name}
+		row.ownerUID = w.UID
 		if t, err := time.Parse(time.RFC3339, w.Status.LastActiveAt); err == nil {
 			row.LastActiveAt = &t
 		}
@@ -93,9 +99,9 @@ func (h *monitoringHandler) targets(ctx context.Context) ([]monitoringTarget, er
 		return rows[i].Kind < rows[j].Kind
 	})
 	for i := range rows {
-		if h.reader == nil {
+		if h.reader == nil && h.kube == nil {
 			rows[i].Availability = "unsupported"
-			rows[i].Reason = "Container metrics and logs require an embedded Docker data source"
+			rows[i].Reason = "No container monitoring data source configured"
 		}
 	}
 	return rows, nil
@@ -162,7 +168,13 @@ func (h *monitoringHandler) snapshot(w http.ResponseWriter, r *http.Request) {
 				filtered[i].Reason = "Data source timed out"
 				return
 			}
-			m, err := h.reader.ReadContainerMetrics(ctx, filtered[i].container)
+			var m *backend.ContainerMetrics
+			var err error
+			if h.kube != nil {
+				m, err = h.kube.metrics(ctx, filtered[i])
+			} else {
+				m, err = h.reader.ReadContainerMetrics(ctx, filtered[i].container)
+			}
 			if err != nil {
 				filtered[i].Availability = "error"
 				filtered[i].Reason = "Container data source unavailable"
@@ -218,7 +230,12 @@ func (h *monitoringHandler) logs(w http.ResponseWriter, r *http.Request) {
 			httputil.WriteError(w, 501, row.Reason)
 			return
 		}
-		result, err := h.reader.ReadContainerLogs(ctx, row.container, tail, since)
+		var result *backend.ContainerLogs
+		if h.kube != nil {
+			result, err = h.kube.logs(ctx, row, tail, since)
+		} else {
+			result, err = h.reader.ReadContainerLogs(ctx, row.container, tail, since)
+		}
 		if errors.Is(err, backend.ErrNotFound) {
 			httputil.WriteError(w, 404, "Container does not exist")
 			return
